@@ -1,0 +1,463 @@
+"""
+مدیریت خودکار پروکسی v2ray
+- دریافت کانفیگ از سابسکریپشن
+- پارس VLESS URI
+- تست دسترسی سرورها
+- ساخت کانفیگ v2ray با بهترین سرورها + لود بالانسر
+- استارت v2ray و تأیید اتصال
+"""
+
+import json
+import os
+import signal
+import socket
+import subprocess
+import sys
+import time
+import logging
+from urllib.parse import parse_qs, unquote
+
+logging.basicConfig(
+    level=logging.INFO,
+    format='%(asctime)s - %(levelname)s - %(message)s'
+)
+logger = logging.getLogger(__name__)
+
+# ─── تنظیمات ───
+SUBSCRIPTION_URL = "https://versub.vercel.app/guards/252ce5d36cd82e6c1a5083a5f96455b0"
+V2RAY_BIN = "/usr/local/bin/v2ray"
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+CONFIG_PATH = os.path.join(BASE_DIR, "v2ray_config.json")
+PID_FILE = os.path.join(BASE_DIR, ".v2ray.pid")
+SOCKS_PORT = 10810
+HTTP_PORT = 10809
+MAX_SERVERS = 5
+
+
+def fetch_subscription() -> list[str]:
+    """دریافت لینک‌های سابسکریپشن"""
+    import urllib.request
+
+    logger.info("📥 دریافت کانفیگ‌ها از سابسکریپشن...")
+
+    try:
+        req = urllib.request.Request(
+            SUBSCRIPTION_URL,
+            headers={'User-Agent': 'Mozilla/5.0'}
+        )
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            content = resp.read().decode('utf-8').strip()
+    except Exception as e:
+        logger.error(f"❌ خطا در دریافت سابسکریپشن: {e}")
+        return []
+
+    lines = [line.strip() for line in content.splitlines() if line.strip()]
+    vless_links = [l for l in lines if l.startswith('vless://')]
+    logger.info(f"✅ {len(vless_links)} کانفیگ VLESS پیدا شد")
+    return vless_links
+
+
+def parse_vless_uri(uri: str) -> dict | None:
+    """پارس یک VLESS URI به دیکشنری"""
+    try:
+        without_scheme = uri[len('vless://'):]
+        main_part, *name_part = without_scheme.split('#', 1)
+        name = unquote(name_part[0]) if name_part else "unknown"
+
+        user_part, rest = main_part.split('@', 1)
+        uuid = user_part
+
+        host_port, *query_part = rest.split('?', 1)
+        if host_port.startswith('['):
+            addr_end = host_port.index(']')
+            address = host_port[1:addr_end]
+            port = int(host_port[addr_end + 2:])
+        else:
+            parts = host_port.rsplit(':', 1)
+            address = parts[0]
+            port = int(parts[1])
+
+        params = {}
+        if query_part:
+            params = parse_qs(query_part[0], keep_blank_values=True)
+            params = {k: v[0] if len(v) == 1 else v for k, v in params.items()}
+
+        return {
+            'name': name,
+            'uuid': uuid,
+            'address': address,
+            'port': port,
+            'security': params.get('security', 'none'),
+            'type': params.get('type', 'tcp'),
+            'headerType': params.get('headerType', ''),
+            'host': params.get('host', ''),
+            'path': params.get('path', '/'),
+            'sni': params.get('sni', ''),
+            'fp': params.get('fp', ''),
+            'serviceName': params.get('serviceName', ''),
+            'mode': params.get('mode', ''),
+        }
+    except Exception as e:
+        logger.debug(f"پارس ناموفق: {uri[:60]}... -> {e}")
+        return None
+
+
+def build_outbound(config: dict, tag: str) -> dict:
+    """ساخت outbound v2ray از کانفیگ پارس شده"""
+    outbound = {
+        "tag": tag,
+        "protocol": "vless",
+        "settings": {
+            "vnext": [{
+                "address": config['address'],
+                "port": config['port'],
+                "users": [{
+                    "id": config['uuid'],
+                    "encryption": "none"
+                }]
+            }]
+        },
+        "streamSettings": {}
+    }
+
+    stream = outbound["streamSettings"]
+    net_type = config['type']
+    security = config['security']
+
+    # ─── Transport ───
+    if net_type == 'tcp':
+        stream["network"] = "tcp"
+        if config.get('headerType') == 'http':
+            host = config.get('host', '')
+            stream["tcpSettings"] = {
+                "header": {
+                    "type": "http",
+                    "request": {
+                        "version": "1.1",
+                        "method": "GET",
+                        "path": [config.get('path', '/')],
+                        "headers": {
+                            "Host": [host] if host else [],
+                            "User-Agent": ["Mozilla/5.0"],
+                            "Accept-Encoding": ["gzip, deflate"],
+                            "Connection": ["keep-alive"],
+                            "Pragma": "no-cache"
+                        }
+                    }
+                }
+            }
+
+    elif net_type == 'ws':
+        stream["network"] = "ws"
+        ws_settings = {"path": config.get('path', '/')}
+        if config.get('host'):
+            ws_settings["headers"] = {"Host": config['host']}
+        stream["wsSettings"] = ws_settings
+
+    elif net_type == 'grpc':
+        stream["network"] = "grpc"
+        stream["grpcSettings"] = {
+            "serviceName": config.get('serviceName', 'vless'),
+            "multiMode": config.get('mode', '') == 'multi'
+        }
+
+    elif net_type == 'xhttp':
+        stream["network"] = "splithttp"
+        stream["splithttpSettings"] = {
+            "path": config.get('path', '/'),
+            "host": config.get('host', '')
+        }
+
+    else:
+        stream["network"] = net_type
+
+    # ─── Security (TLS) ───
+    if security == 'tls':
+        stream["security"] = "tls"
+        tls_settings = {"allowInsecure": False}
+        if config.get('sni'):
+            tls_settings["serverName"] = config['sni']
+        if config.get('fp'):
+            tls_settings["fingerprint"] = config['fp']
+        stream["tlsSettings"] = tls_settings
+
+    return outbound
+
+
+def test_server_reachability(address: str, port: int, timeout: float = 5) -> float:
+    """تست دسترسی TCP — برمی‌گردونه لیتنسی (ثانیه) یا -1"""
+    try:
+        start = time.time()
+        sock = socket.create_connection((address, port), timeout=timeout)
+        elapsed = time.time() - start
+        sock.close()
+        return elapsed
+    except Exception:
+        return -1
+
+
+def find_best_servers(vless_links: list[str]) -> list[dict]:
+    """تست دسترسی و انتخاب بهترین سرورها"""
+    configs = []
+    for link in vless_links:
+        parsed = parse_vless_uri(link)
+        if parsed:
+            configs.append(parsed)
+
+    if not configs:
+        return []
+
+    logger.info(f"🔍 تست دسترسی {len(configs)} سرور...")
+
+    reachable = []
+    for cfg in configs:
+        latency = test_server_reachability(cfg['address'], cfg['port'])
+        if latency >= 0:
+            cfg['tcp_latency'] = latency
+            reachable.append(cfg)
+            logger.info(f"  ✅ {cfg['name'][:40]:40s} ({cfg['address']}:{cfg['port']}) — {latency*1000:.0f}ms")
+        else:
+            logger.info(f"  ❌ {cfg['name'][:40]:40s} ({cfg['address']}:{cfg['port']})")
+
+    if not reachable:
+        logger.error("❌ هیچ سروری در دسترس نیست!")
+        return []
+
+    # مرتب‌سازی بر اساس سرعت TCP
+    reachable.sort(key=lambda x: x['tcp_latency'])
+
+    logger.info(f"\n🏆 {len(reachable)} سرور در دسترس — بهترین: {reachable[0]['name']}")
+    return reachable[:MAX_SERVERS]
+
+
+def generate_v2ray_config(servers: list[dict]) -> dict:
+    """ساخت فایل کانفیگ v2ray"""
+    outbounds = []
+    tags = []
+
+    for i, srv in enumerate(servers):
+        tag = f"proxy-{i}" if i > 0 else "proxy"
+        tags.append(tag)
+        outbounds.append(build_outbound(srv, tag))
+
+    outbounds.append({"tag": "direct", "protocol": "freedom", "settings": {}})
+
+    config = {
+        "log": {"loglevel": "warning"},
+        "inbounds": [
+            {
+                "tag": "socks-in",
+                "port": SOCKS_PORT,
+                "listen": "127.0.0.1",
+                "protocol": "socks",
+                "settings": {"auth": "noauth", "udp": True}
+            },
+            {
+                "tag": "http-in",
+                "port": HTTP_PORT,
+                "listen": "127.0.0.1",
+                "protocol": "http",
+                "settings": {}
+            }
+        ],
+        "outbounds": outbounds,
+    }
+
+    if len(tags) > 1:
+        config["routing"] = {
+            "domainStrategy": "AsIs",
+            "rules": [{
+                "type": "field",
+                "balancerTag": "balancer",
+                "network": "tcp,udp"
+            }],
+            "balancers": [{
+                "tag": "balancer",
+                "selector": tags,
+                "strategy": {"type": "leastPing"}
+            }]
+        }
+        config["observatory"] = {
+            "subjectSelector": tags,
+            "probeURL": "https://api.telegram.org",
+            "probeInterval": "60s",
+            "enableConcurrency": True
+        }
+
+    return config
+
+
+def kill_existing_v2ray():
+    """توقف همه v2ray‌های در حال اجرا"""
+    # از PID فایل
+    if os.path.exists(PID_FILE):
+        try:
+            with open(PID_FILE, 'r') as f:
+                pid = int(f.read().strip())
+            os.kill(pid, signal.SIGTERM)
+            logger.info(f"🛑 v2ray قبلی متوقف شد (PID: {pid})")
+        except (ProcessLookupError, ValueError, OSError):
+            pass
+        try:
+            os.remove(PID_FILE)
+        except OSError:
+            pass
+
+    # از systemd
+    subprocess.run(
+        ["systemctl", "--user", "stop", "v2ray-bot.service"],
+        capture_output=True, timeout=5
+    )
+
+    # پاکسازی هر v2ray کاربر فعلی
+    subprocess.run(
+        ["pkill", "-u", str(os.getuid()), "-f", "v2ray run"],
+        capture_output=True
+    )
+    time.sleep(2)
+
+
+def start_v2ray() -> bool:
+    """شروع v2ray"""
+    if not os.path.exists(CONFIG_PATH):
+        logger.error("❌ فایل کانفیگ وجود نداره!")
+        return False
+
+    logger.info("🚀 شروع v2ray...")
+    process = subprocess.Popen(
+        [V2RAY_BIN, "run", "-config", CONFIG_PATH],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.PIPE
+    )
+
+    # صبر برای شروع کامل
+    time.sleep(3)
+
+    if process.poll() is not None:
+        stderr = process.stderr.read().decode() if process.stderr else ""
+        logger.error(f"❌ v2ray نتونست شروع بشه!\n{stderr[:500]}")
+        return False
+
+    with open(PID_FILE, 'w') as f:
+        f.write(str(process.pid))
+
+    logger.info(f"✅ v2ray شروع شد (PID: {process.pid})")
+    return True
+
+
+def verify_connection(max_retries: int = 5, wait_between: int = 3) -> bool:
+    """تأیید اتصال به تلگرام از طریق پروکسی"""
+    logger.info("🔗 تأیید اتصال به تلگرام...")
+
+    for i in range(max_retries):
+        try:
+            result = subprocess.run(
+                ["curl", "-x", f"socks5h://127.0.0.1:{SOCKS_PORT}",
+                 "--connect-timeout", "15", "--max-time", "20",
+                 "-s", "-o", "/dev/null", "-w", "%{http_code}",
+                 "https://api.telegram.org"],
+                capture_output=True, text=True, timeout=25
+            )
+            code = result.stdout.strip()
+            if result.returncode == 0 and code and code != '000':
+                logger.info(f"  ✅ تلاش {i+1}: اتصال برقرار (HTTP {code})")
+                return True
+            else:
+                logger.info(f"  ⏳ تلاش {i+1}/{max_retries}: هنوز وصل نشده (code={code})...")
+        except Exception as e:
+            logger.info(f"  ⏳ تلاش {i+1}/{max_retries}: خطا — {e}")
+
+        if i < max_retries - 1:
+            time.sleep(wait_between)
+
+    return False
+
+
+def setup_proxy() -> bool:
+    """
+    فرآیند اصلی:
+    ۱. دریافت سابسکریپشن
+    ۲. تست سرورها
+    ۳. ساخت کانفیگ
+    ۴. استارت v2ray
+    ۵. تأیید اتصال (با retry)
+    ۶. اگه فِیل شد → سرورهای بعدی رو امتحان کن
+    """
+    logger.info("═" * 50)
+    logger.info("  🚀 شروع تنظیم پروکسی خودکار")
+    logger.info("═" * 50)
+
+    # ─── ۱. دریافت ───
+    links = fetch_subscription()
+    if not links:
+        logger.warning("⚠️ سابسکریپشن خالی! تلاش با کانفیگ قبلی...")
+        if os.path.exists(CONFIG_PATH):
+            kill_existing_v2ray()
+            return start_v2ray() and verify_connection()
+        return False
+
+    # ─── ۲. پارس و تست TCP ───
+    all_configs = []
+    for link in links:
+        parsed = parse_vless_uri(link)
+        if parsed:
+            all_configs.append(parsed)
+
+    logger.info(f"🔍 تست دسترسی {len(all_configs)} سرور...")
+
+    reachable = []
+    for cfg in all_configs:
+        latency = test_server_reachability(cfg['address'], cfg['port'])
+        if latency >= 0:
+            cfg['tcp_latency'] = latency
+            reachable.append(cfg)
+            logger.info(f"  ✅ {cfg['name'][:40]:40s} — {latency*1000:.0f}ms")
+        else:
+            logger.info(f"  ❌ {cfg['name'][:40]:40s}")
+
+    if not reachable:
+        logger.error("❌ هیچ سروری در دسترس نیست!")
+        if os.path.exists(CONFIG_PATH):
+            logger.info("🔄 تلاش با کانفیگ قبلی...")
+            kill_existing_v2ray()
+            return start_v2ray() and verify_connection()
+        return False
+
+    reachable.sort(key=lambda x: x['tcp_latency'])
+    logger.info(f"\n🏆 {len(reachable)} سرور در دسترس")
+
+    # ─── ۳. امتحان دسته‌ای — هر بار MAX_SERVERS تا ───
+    kill_existing_v2ray()
+
+    for batch_start in range(0, len(reachable), MAX_SERVERS):
+        batch = reachable[batch_start:batch_start + MAX_SERVERS]
+        server_names = ', '.join(s['name'][:20] for s in batch)
+        logger.info(f"\n🔄 تلاش با سرورها: {server_names}")
+
+        # ساخت کانفیگ
+        config = generate_v2ray_config(batch)
+        with open(CONFIG_PATH, 'w') as f:
+            json.dump(config, f, indent=2, ensure_ascii=False)
+
+        # استارت v2ray
+        if not start_v2ray():
+            continue
+
+        # تأیید اتصال
+        if verify_connection():
+            logger.info("═" * 50)
+            logger.info("  ✅ اتصال به تلگرام برقرار شد!")
+            logger.info(f"  سرورهای فعال: {server_names}")
+            logger.info("═" * 50)
+            return True
+        else:
+            logger.warning("⚠️ این دسته کار نکرد، تلاش با سرورهای بعدی...")
+            kill_existing_v2ray()
+
+    logger.error("❌ هیچ سروری نتونست به تلگرام وصل بشه!")
+    return False
+
+
+if __name__ == '__main__':
+    success = setup_proxy()
+    sys.exit(0 if success else 1)
