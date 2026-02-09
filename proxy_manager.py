@@ -7,8 +7,11 @@
 - استارت v2ray و تأیید اتصال
 """
 
+from __future__ import annotations
+
 import json
 import os
+import platform
 import signal
 import socket
 import subprocess
@@ -16,6 +19,8 @@ import sys
 import time
 import logging
 from urllib.parse import parse_qs, unquote
+
+IS_WINDOWS = platform.system() == "Windows"
 
 logging.basicConfig(
     level=logging.INFO,
@@ -25,13 +30,39 @@ logger = logging.getLogger(__name__)
 
 # ─── تنظیمات ───
 SUBSCRIPTION_URL = "https://versub.vercel.app/guards/252ce5d36cd82e6c1a5083a5f96455b0"
-V2RAY_BIN = "/usr/local/bin/v2ray"
+V2RAY_BIN = "v2ray.exe" if IS_WINDOWS else "/usr/local/bin/v2ray"
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 CONFIG_PATH = os.path.join(BASE_DIR, "v2ray_config.json")
 PID_FILE = os.path.join(BASE_DIR, ".v2ray.pid")
 SOCKS_PORT = 10810
 HTTP_PORT = 10809
 MAX_SERVERS = 5
+RETRY_INTERVAL = 60          # ثانیه بین هر دور تلاش
+MAX_TOTAL_RETRIES = 0        # 0 = بی‌نهایت تلاش کن تا وصل بشه
+
+
+def check_direct_connection(timeout: int = 10) -> bool:
+    """
+    بررسی اتصال مستقیم به تلگرام (بدون پروکسی).
+    اگه VPN روی سیستم فعال باشه، مستقیم وصل می‌شه.
+    """
+    import requests
+
+    logger.info("🔍 بررسی اتصال مستقیم به تلگرام (بدون پروکسی)...")
+
+    try:
+        resp = requests.get(
+            "https://api.telegram.org",
+            timeout=timeout
+        )
+        if resp.status_code:
+            logger.info(f"  ✅ تلگرام مستقیم در دسترسه! (HTTP {resp.status_code})")
+            logger.info("  ℹ️ به نظر VPN/اتصال آزاد فعاله — نیازی به پروکسی نیست.")
+            return True
+    except Exception as e:
+        logger.info(f"  ❌ اتصال مستقیم ناموفق — {e}")
+
+    return False
 
 
 def fetch_subscription() -> list[str]:
@@ -294,7 +325,13 @@ def kill_existing_v2ray():
         try:
             with open(PID_FILE, 'r') as f:
                 pid = int(f.read().strip())
-            os.kill(pid, signal.SIGTERM)
+            if IS_WINDOWS:
+                subprocess.run(
+                    ["taskkill", "/F", "/PID", str(pid)],
+                    capture_output=True, timeout=5
+                )
+            else:
+                os.kill(pid, signal.SIGTERM)
             logger.info(f"🛑 v2ray قبلی متوقف شد (PID: {pid})")
         except (ProcessLookupError, ValueError, OSError):
             pass
@@ -303,17 +340,23 @@ def kill_existing_v2ray():
         except OSError:
             pass
 
-    # از systemd
-    subprocess.run(
-        ["systemctl", "--user", "stop", "v2ray-bot.service"],
-        capture_output=True, timeout=5
-    )
-
-    # پاکسازی هر v2ray کاربر فعلی
-    subprocess.run(
-        ["pkill", "-u", str(os.getuid()), "-f", "v2ray run"],
-        capture_output=True
-    )
+    if IS_WINDOWS:
+        # پاکسازی هر v2ray روی ویندوز
+        subprocess.run(
+            ["taskkill", "/F", "/IM", "v2ray.exe"],
+            capture_output=True, timeout=5
+        )
+    else:
+        # از systemd
+        subprocess.run(
+            ["systemctl", "--user", "stop", "v2ray-bot.service"],
+            capture_output=True, timeout=5
+        )
+        # پاکسازی هر v2ray کاربر فعلی
+        subprocess.run(
+            ["pkill", "-u", str(os.getuid()), "-f", "v2ray run"],
+            capture_output=True
+        )
     time.sleep(2)
 
 
@@ -347,25 +390,27 @@ def start_v2ray() -> bool:
 
 def verify_connection(max_retries: int = 5, wait_between: int = 3) -> bool:
     """تأیید اتصال به تلگرام از طریق پروکسی"""
+    import requests
+
     logger.info("🔗 تأیید اتصال به تلگرام...")
+
+    proxies = {
+        'http': f'socks5h://127.0.0.1:{SOCKS_PORT}',
+        'https': f'socks5h://127.0.0.1:{SOCKS_PORT}',
+    }
 
     for i in range(max_retries):
         try:
-            result = subprocess.run(
-                ["curl", "-x", f"socks5h://127.0.0.1:{SOCKS_PORT}",
-                 "--connect-timeout", "15", "--max-time", "20",
-                 "-s", "-o", "/dev/null", "-w", "%{http_code}",
-                 "https://api.telegram.org"],
-                capture_output=True, text=True, timeout=25
+            resp = requests.get(
+                "https://api.telegram.org",
+                proxies=proxies,
+                timeout=20
             )
-            code = result.stdout.strip()
-            if result.returncode == 0 and code and code != '000':
-                logger.info(f"  ✅ تلاش {i+1}: اتصال برقرار (HTTP {code})")
-                return True
-            else:
-                logger.info(f"  ⏳ تلاش {i+1}/{max_retries}: هنوز وصل نشده (code={code})...")
+            code = resp.status_code
+            logger.info(f"  ✅ تلاش {i+1}: اتصال برقرار (HTTP {code})")
+            return True
         except Exception as e:
-            logger.info(f"  ⏳ تلاش {i+1}/{max_retries}: خطا — {e}")
+            logger.info(f"  ⏳ تلاش {i+1}/{max_retries}: هنوز وصل نشده — {e}")
 
         if i < max_retries - 1:
             time.sleep(wait_between)
@@ -373,20 +418,16 @@ def verify_connection(max_retries: int = 5, wait_between: int = 3) -> bool:
     return False
 
 
-def setup_proxy() -> bool:
+def _try_once() -> bool:
     """
-    فرآیند اصلی:
-    ۱. دریافت سابسکریپشن
+    یک دور تلاش:
+    ۱. دریافت سابسکریپشن جدید
     ۲. تست سرورها
     ۳. ساخت کانفیگ
     ۴. استارت v2ray
-    ۵. تأیید اتصال (با retry)
-    ۶. اگه فِیل شد → سرورهای بعدی رو امتحان کن
+    ۵. تأیید اتصال
+    برمی‌گردونه True اگه اتصال برقرار شد
     """
-    logger.info("═" * 50)
-    logger.info("  🚀 شروع تنظیم پروکسی خودکار")
-    logger.info("═" * 50)
-
     # ─── ۱. دریافت ───
     links = fetch_subscription()
     if not links:
@@ -454,8 +495,52 @@ def setup_proxy() -> bool:
             logger.warning("⚠️ این دسته کار نکرد، تلاش با سرورهای بعدی...")
             kill_existing_v2ray()
 
-    logger.error("❌ هیچ سروری نتونست به تلگرام وصل بشه!")
+    logger.error("❌ این دور هیچ سروری کار نکرد.")
     return False
+
+
+def setup_proxy() -> str | None:
+    """
+    فرآیند اصلی:
+    ۱. اول چک می‌کنه آیا VPN/اتصال مستقیم فعاله
+    ۲. اگه نبود → با تلاش مکرر پروکسی رو راه‌اندازی می‌کنه
+
+    خروجی:
+        "direct" → تلگرام مستقیم در دسترسه (VPN فعاله)
+        "proxy"  → پروکسی v2ray راه‌اندازی شد
+        None     → هیچ‌کدوم کار نکرد
+    """
+    # ─── مرحله ۰: بررسی اتصال مستقیم (VPN) ───
+    if check_direct_connection():
+        return "direct"
+
+    logger.info("🔒 اتصال مستقیم نداری — شروع تنظیم پروکسی...")
+
+    attempt = 0
+
+    while True:
+        attempt += 1
+        logger.info("═" * 50)
+        logger.info(f"  🚀 دور {attempt} — دریافت کانفیگ جدید و تلاش اتصال")
+        logger.info("═" * 50)
+
+        # هر دور دوباره VPN رو چک کن (شاید کاربر وسط کار VPN رو روشن کرده)
+        if attempt > 1 and check_direct_connection():
+            return "direct"
+
+        try:
+            if _try_once():
+                return "proxy"
+        except Exception as e:
+            logger.error(f"❌ خطای غیرمنتظره در دور {attempt}: {e}")
+
+        # بررسی حد تلاش
+        if MAX_TOTAL_RETRIES > 0 and attempt >= MAX_TOTAL_RETRIES:
+            logger.error(f"❌ بعد از {attempt} دور تلاش، اتصال برقرار نشد!")
+            return None
+
+        logger.info(f"⏳ {RETRY_INTERVAL} ثانیه صبر تا دور بعدی...")
+        time.sleep(RETRY_INTERVAL)
 
 
 if __name__ == '__main__':
