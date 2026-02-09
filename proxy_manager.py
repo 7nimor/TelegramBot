@@ -29,14 +29,40 @@ logging.basicConfig(
 logger = logging.getLogger(__name__)
 
 # ─── تنظیمات ───
-SUBSCRIPTION_URL = "https://versub.vercel.app/guards/252ce5d36cd82e6c1a5083a5f96455b0"
+# لیست سابسکریپشن‌ها — از همه دانلود می‌کنه و بهترین‌ها رو انتخاب می‌کنه
+SUBSCRIPTION_URLS = [
+    # سابسکریپشن اختصاصی
+    "https://versub.vercel.app/guards/252ce5d36cd82e6c1a5083a5f96455b0",
+
+    # ─── ریپوهای گیتهاب (رایگان، به‌روز خودکار) ───
+    # yebekhe — TelegramV2rayCollector (فقط VLESS)
+    "https://raw.githubusercontent.com/yebekhe/TelegramV2rayCollector/main/sub/base64/vless",
+
+    # barry-far — V2ray-Configs
+    "https://raw.githubusercontent.com/barry-far/V2ray-Configs/main/All_Configs_Sub.txt",
+
+    # mahdibland — V2RayAggregator
+    "https://raw.githubusercontent.com/mahdibland/V2RayAggregator/master/sub/sub_merge_base64.txt",
+
+    # soroushmirzaei — telegram-configs-collector (فقط VLESS)
+    "https://raw.githubusercontent.com/soroushmirzaei/telegram-configs-collector/main/protocols/vless",
+
+    # mfuu — v2ray
+    "https://raw.githubusercontent.com/mfuu/v2ray/master/v2ray",
+
+    # Pawdroid — Free-servers
+    "https://raw.githubusercontent.com/Pawdroid/Free-servers/main/sub",
+    'https://raw.githubusercontent.com/Firmfox/Proxify/refs/heads/main/v2ray_configs/mixed/subscription-2.txt',
+    'https://raw.githubusercontent.com/MatinGhanbari/v2ray-configs/main/subscriptions/filtered/subs/vmess.txt',
+    'https://raw.githubusercontent.com/Surfboardv2ray/TGParse/main/splitted/vless',
+]
 V2RAY_BIN = "v2ray.exe" if IS_WINDOWS else "/usr/local/bin/v2ray"
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 CONFIG_PATH = os.path.join(BASE_DIR, "v2ray_config.json")
 PID_FILE = os.path.join(BASE_DIR, ".v2ray.pid")
 SOCKS_PORT = 10810
 HTTP_PORT = 10809
-MAX_SERVERS = 5
+MAX_SERVERS = 1
 RETRY_INTERVAL = 10          # ثانیه بین هر دور تلاش
 MAX_TOTAL_RETRIES = 0        # 0 = بی‌نهایت تلاش کن تا وصل بشه
 
@@ -65,27 +91,46 @@ def check_direct_connection(timeout: int = 10) -> bool:
     return False
 
 
-def fetch_subscription() -> list[str]:
-    """دریافت لینک‌های سابسکریپشن"""
-    import urllib.request
+def _decode_base64(text: str) -> str:
+    """دیکود base64 — اگه base64 نبود همون متن رو برمی‌گردونه"""
+    import base64
+    try:
+        # اگه خطوط vless:// داره، base64 نیست
+        if 'vless://' in text or 'vmess://' in text:
+            return text
+        # padding اضافه کن
+        padded = text.strip() + '=' * (-len(text.strip()) % 4)
+        decoded = base64.b64decode(padded).decode('utf-8', errors='ignore')
+        if 'vless://' in decoded or 'vmess://' in decoded:
+            return decoded
+    except Exception:
+        pass
+    return text
 
-    logger.info("📥 دریافت کانفیگ‌ها از سابسکریپشن...")
+
+def _fetch_one_subscription(url: str) -> list[str]:
+    """دریافت لینک‌های VLESS از یک سابسکریپشن"""
+    import urllib.request
 
     try:
         req = urllib.request.Request(
-            SUBSCRIPTION_URL,
+            url,
             headers={'User-Agent': 'Mozilla/5.0'}
         )
-        with urllib.request.urlopen(req, timeout=15) as resp:
-            content = resp.read().decode('utf-8').strip()
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            content = resp.read().decode('utf-8', errors='ignore').strip()
     except Exception as e:
-        logger.error(f"❌ خطا در دریافت سابسکریپشن: {e}")
+        logger.warning(f"  ⚠️ خطا: {e}")
         return []
 
+    if not content:
+        return []
+
+    # دیکود base64 در صورت نیاز
+    content = _decode_base64(content)
+
     lines = [line.strip() for line in content.splitlines() if line.strip()]
-    vless_links = [l for l in lines if l.startswith('vless://')]
-    logger.info(f"✅ {len(vless_links)} کانفیگ VLESS پیدا شد")
-    return vless_links
+    return [l for l in lines if l.startswith('vless://')]
 
 
 def parse_vless_uri(uri: str) -> dict | None:
@@ -215,7 +260,7 @@ def build_outbound(config: dict, tag: str) -> dict:
     return outbound
 
 
-def test_server_reachability(address: str, port: int, timeout: float = 5) -> float:
+def test_server_reachability(address: str, port: int, timeout: float = 3) -> float:
     """تست دسترسی TCP — برمی‌گردونه لیتنسی (ثانیه) یا -1"""
     try:
         start = time.time()
@@ -420,80 +465,82 @@ def verify_connection(max_retries: int = 5, wait_between: int = 3) -> bool:
 
 def _try_once() -> bool:
     """
-    یک دور تلاش:
-    ۱. دریافت سابسکریپشن جدید
-    ۲. تست سرورها
-    ۳. ساخت کانفیگ
-    ۴. استارت v2ray
-    ۵. تأیید اتصال
-    برمی‌گردونه True اگه اتصال برقرار شد
+    یک دور تلاش سریع:
+    سابسکریپشن‌ها رو یکی‌یکی می‌خونه، سرورها رو تست می‌کنه،
+    و به اولین سرور فعال فوری وصل می‌شه — بدون صبر برای بقیه.
     """
-    # ─── ۱. دریافت ───
-    links = fetch_subscription()
-    if not links:
-        logger.warning("⚠️ سابسکریپشن خالی! تلاش با کانفیگ قبلی...")
-        if os.path.exists(CONFIG_PATH):
-            kill_existing_v2ray()
-            return start_v2ray() and verify_connection()
-        return False
+    import random
 
-    # ─── ۲. پارس و تست TCP ───
-    all_configs = []
-    for link in links:
-        parsed = parse_vless_uri(link)
-        if parsed:
-            all_configs.append(parsed)
+    any_links_found = False
 
-    logger.info(f"🔍 تست دسترسی {len(all_configs)} سرور...")
+    # ─── ترتیب سابسکریپشن‌ها رو شافل کن تا هر دور از یه جا شروع بشه ───
+    urls = list(SUBSCRIPTION_URLS)
+    random.shuffle(urls)
 
-    reachable = []
-    for cfg in all_configs:
-        latency = test_server_reachability(cfg['address'], cfg['port'])
-        if latency >= 0:
-            cfg['tcp_latency'] = latency
-            reachable.append(cfg)
-            logger.info(f"  ✅ {cfg['name'][:40]:40s} — {latency*1000:.0f}ms")
-        else:
-            logger.info(f"  ❌ {cfg['name'][:40]:40s}")
+    for idx, url in enumerate(urls, 1):
+        short_url = url.split('/')[-1][:40] if '/' in url else url[:40]
+        logger.info(f"📥 [{idx}/{len(urls)}] دریافت از: {short_url}...")
 
-    if not reachable:
-        logger.error("❌ هیچ سروری در دسترس نیست!")
-        if os.path.exists(CONFIG_PATH):
-            logger.info("🔄 تلاش با کانفیگ قبلی...")
-            kill_existing_v2ray()
-            return start_v2ray() and verify_connection()
-        return False
+        # ─── ۱. دریافت ───
+        links = _fetch_one_subscription(url)
+        if not links:
+            continue
 
-    reachable.sort(key=lambda x: x['tcp_latency'])
-    logger.info(f"\n🏆 {len(reachable)} سرور در دسترس")
+        any_links_found = True
+        logger.info(f"  📄 {len(links)} کانفیگ VLESS پیدا شد")
 
-    # ─── ۳. امتحان دسته‌ای — هر بار MAX_SERVERS تا ───
-    kill_existing_v2ray()
+        # ─── ۲. پارس و تست سریع TCP ───
+        reachable = []
+        for link in links:
+            parsed = parse_vless_uri(link)
+            if not parsed:
+                continue
 
-    for batch_start in range(0, len(reachable), MAX_SERVERS):
-        batch = reachable[batch_start:batch_start + MAX_SERVERS]
+            latency = test_server_reachability(parsed['address'], parsed['port'])
+            if latency >= 0:
+                parsed['tcp_latency'] = latency
+                reachable.append(parsed)
+                logger.info(f"  ✅ {parsed['name'][:40]:40s} — {latency*1000:.0f}ms")
+
+                # به اندازه کافی سرور داریم → سریع برو وصل شو
+                if len(reachable) >= MAX_SERVERS:
+                    break
+
+        if not reachable:
+            logger.info(f"  ❌ هیچ سرور فعالی توی این منبع نبود")
+            continue
+
+        # ─── ۳. فوری وصل شو ───
+        reachable.sort(key=lambda x: x['tcp_latency'])
+        batch = reachable[:MAX_SERVERS]
         server_names = ', '.join(s['name'][:20] for s in batch)
-        logger.info(f"\n🔄 تلاش با سرورها: {server_names}")
+        logger.info(f"⚡ وصل شدن به: {server_names}")
 
-        # ساخت کانفیگ
+        kill_existing_v2ray()
+
         config = generate_v2ray_config(batch)
         with open(CONFIG_PATH, 'w') as f:
             json.dump(config, f, indent=2, ensure_ascii=False)
 
-        # استارت v2ray
         if not start_v2ray():
             continue
 
-        # تأیید اتصال
         if verify_connection():
             logger.info("═" * 50)
             logger.info("  ✅ اتصال به تلگرام برقرار شد!")
-            logger.info(f"  سرورهای فعال: {server_names}")
+            logger.info(f"  سرور: {server_names}")
+            logger.info(f"  منبع: {short_url}")
             logger.info("═" * 50)
             return True
         else:
-            logger.warning("⚠️ این دسته کار نکرد، تلاش با سرورهای بعدی...")
+            logger.warning("⚠️ کار نکرد، منبع بعدی...")
             kill_existing_v2ray()
+
+    if not any_links_found:
+        logger.warning("⚠️ هیچ سابسکریپشنی جواب نداد! تلاش با کانفیگ قبلی...")
+        if os.path.exists(CONFIG_PATH):
+            kill_existing_v2ray()
+            return start_v2ray() and verify_connection()
 
     logger.error("❌ این دور هیچ سروری کار نکرد.")
     return False
