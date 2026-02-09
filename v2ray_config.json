@@ -28,11 +28,11 @@
       "settings": {
         "vnext": [
           {
-            "address": "in-yeki-vase-mahsa.global.ssl.fastly.net",
-            "port": 443,
+            "address": "est.node.bytespecter.com",
+            "port": 80,
             "users": [
               {
-                "id": "5003ee68-7646-45b1-ada9-27afa4e99fd4",
+                "id": "d5980fa2-ff90-02e8-abed-a16716980dd7",
                 "encryption": "none"
               }
             ]
@@ -40,18 +40,33 @@
         ]
       },
       "streamSettings": {
-        "network": "ws",
-        "wsSettings": {
-          "path": "/containers/fi",
-          "headers": {
-            "Host": "in-yeki-vase-mahsa.global.ssl.fastly.net"
+        "network": "tcp",
+        "tcpSettings": {
+          "header": {
+            "type": "http",
+            "request": {
+              "version": "1.1",
+              "method": "GET",
+              "path": [
+                "/"
+              ],
+              "headers": {
+                "Host": [
+                  "mir-data-60.myket.ir"
+                ],
+                "User-Agent": [
+                  "Mozilla/5.0"
+                ],
+                "Accept-Encoding": [
+                  "gzip, deflate"
+                ],
+                "Connection": [
+                  "keep-alive"
+                ],
+                "Pragma": "no-cache"
+              }
+            }
           }
-        },
-        "security": "tls",
-        "tlsSettings": {
-          "allowInsecure": false,
-          "serverName": "in-yeki-vase-mahsa.global.ssl.fastly.net",
-          "fingerprint": "chrome"
         }
       }
     },
