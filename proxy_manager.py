@@ -37,7 +37,7 @@ PID_FILE = os.path.join(BASE_DIR, ".v2ray.pid")
 SOCKS_PORT = 10810
 HTTP_PORT = 10809
 MAX_SERVERS = 5
-RETRY_INTERVAL = 60          # ثانیه بین هر دور تلاش
+RETRY_INTERVAL = 10          # ثانیه بین هر دور تلاش
 MAX_TOTAL_RETRIES = 0        # 0 = بی‌نهایت تلاش کن تا وصل بشه
 
 
